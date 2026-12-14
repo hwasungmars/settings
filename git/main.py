@@ -29,6 +29,10 @@ def main(args: argparse.Namespace) -> None:
         pathlib.Path.home() / ".local" / "bin" / "git-default-branch",
         SCRIPT_DIR / "data" / "git-default-branch",
     )
+    force_symlink_to(
+        pathlib.Path.home() / ".local" / "bin" / "git-pr-owners",
+        SCRIPT_DIR / "data" / "git-pr-owners",
+    )
     seed_local_config(pathlib.Path.home() / ".gitconfig.local")
 
 

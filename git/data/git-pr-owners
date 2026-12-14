@@ -1,0 +1,224 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["pathspec>=0.12"]
+# ///
+"""Show which CODEOWNERS approvals a GitHub PR still needs.
+
+Usage:
+    pr-owners https://github.pie.apple.com/foundation-models/axlearn/pull/3457
+    pr-owners 3457            # repo taken from the current checkout (gh's default)
+
+For every changed file it finds the last matching CODEOWNERS rule on the PR's base branch
+(GitHub's "last match wins"), then says whether a current approval satisfies that rule: an
+approving reviewer listed as a user, or an approval GitHub counted on behalf of a listed team (or
+whose author is a member of it). Any one owner on a rule is enough for that rule.
+
+Needs `gh` authenticated for the PR's host.
+"""
+
+import argparse
+import json
+import re
+import subprocess
+import sys
+from collections import defaultdict
+from functools import cache
+
+import pathspec
+
+CODEOWNERS_PATHS = ("CODEOWNERS", ".github/CODEOWNERS", "docs/CODEOWNERS")
+
+
+def gh(host: str, *args: str) -> str:
+    result = subprocess.run(
+        ["gh", "api", "--hostname", host, *args], capture_output=True, text=True
+    )
+    if result.returncode != 0:
+        raise RuntimeError(result.stderr.strip() or result.stdout.strip())
+    return result.stdout
+
+
+def parse_target(target: str, repo: str | None) -> tuple[str, str, str, int]:
+    if m := re.match(r"https?://([^/]+)/([^/]+)/([^/]+)/pull/(\d+)", target):
+        return m[1], m[2], m[3], int(m[4])
+    if not target.isdigit():
+        sys.exit(f"Not a PR URL or number: {target}")
+    nwo = (
+        repo
+        or subprocess.run(
+            ["gh", "repo", "view", "--json", "url", "-q", ".url"],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+    )
+    m = re.match(r"(?:https?://)?([^/]+)/([^/]+)/([^/]+?)/?$", nwo)
+    if m is None:
+        raise SystemExit(f"Cannot parse repo {nwo!r}; pass --repo HOST/OWNER/NAME")
+    return m[1], m[2], m[3], int(target)
+
+
+QUERY = """
+query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      title state reviewDecision baseRefName author { login }
+      reviewRequests(first: 50) {
+        nodes { asCodeOwner requestedReviewer { ... on User { login } ... on Team { slug } } }
+      }
+      latestOpinionatedReviews(first: 100) {
+        nodes { author { login } state onBehalfOf(first: 20) { nodes { slug } } }
+      }
+    }
+  }
+}
+"""
+
+
+def load_codeowners(
+    host: str, owner: str, name: str, ref: str
+) -> list[tuple[str, pathspec.PathSpec, list[str]]]:
+    for path in CODEOWNERS_PATHS:
+        try:
+            text = gh(
+                host,
+                f"repos/{owner}/{name}/contents/{path}?ref={ref}",
+                "-H",
+                "Accept: application/vnd.github.raw",
+            )
+        except RuntimeError:
+            continue
+        rules = []
+        for line in text.splitlines():
+            line = line.split("#", 1)[0].strip()
+            if not line:
+                continue
+            pattern, *owners = line.split()
+            spec = pathspec.PathSpec.from_lines("gitwildmatch", [pattern])
+            rules.append((pattern, spec, owners))
+        return rules
+    sys.exit(f"No CODEOWNERS file on {ref} (looked at {', '.join(CODEOWNERS_PATHS)})")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
+    parser.add_argument("pr", help="PR URL, or PR number with --repo / the current checkout")
+    parser.add_argument("--repo", help="HOST/OWNER/NAME when giving a bare PR number")
+    args = parser.parse_args()
+    host, owner, name, number = parse_target(args.pr, args.repo)
+
+    pr = json.loads(
+        gh(
+            host,
+            "graphql",
+            "-f",
+            f"query={QUERY}",
+            "-F",
+            f"owner={owner}",
+            "-F",
+            f"name={name}",
+            "-F",
+            f"number={number}",
+        )
+    )
+    pr = pr["data"]["repository"]["pullRequest"]
+    files = [
+        f["filename"]
+        for page in json.loads(
+            gh(
+                host,
+                "--paginate",
+                "--slurp",
+                f"repos/{owner}/{name}/pulls/{number}/files?per_page=100",
+            )
+        )
+        for f in page
+    ]
+    rules = load_codeowners(host, owner, name, pr["baseRefName"])
+
+    approvals = {
+        r["author"]["login"].lower(): {t["slug"].lower() for t in r["onBehalfOf"]["nodes"]}
+        for r in pr["latestOpinionatedReviews"]["nodes"]
+        if r["state"] == "APPROVED" and r["author"]
+    }
+    pending = {
+        (n["requestedReviewer"].get("login") or n["requestedReviewer"].get("slug") or "?")
+        for n in pr["reviewRequests"]["nodes"]
+        if n["asCodeOwner"] and n["requestedReviewer"]
+    }
+
+    @cache
+    def team_members(org: str, slug: str) -> frozenset[str] | None:
+        try:
+            out = gh(
+                host,
+                "--paginate",
+                f"orgs/{org}/teams/{slug}/members?per_page=100",
+                "-q",
+                ".[].login",
+            )
+        except RuntimeError:
+            return None  # Not visible to us; rely on onBehalfOf only.
+        return frozenset(out.lower().split())
+
+    def satisfied_by(owner_ref: str) -> list[str]:
+        ref = owner_ref.lstrip("@").lower()
+        if "/" not in ref:  # A user (emails are matched to nobody).
+            return [ref] if ref in approvals else []
+        org, slug = ref.split("/", 1)
+        members = team_members(org, slug) or frozenset()
+        return [who for who, teams in approvals.items() if slug in teams or who in members]
+
+    # Group files by the rule that owns them (last match wins).
+    groups: dict[tuple[str, tuple[str, ...]], list[str]] = defaultdict(list)
+    for path in files:
+        rule = next(
+            (
+                (pat, tuple(owners))
+                for pat, spec, owners in reversed(rules)
+                if spec.match_file(path)
+            ),
+            ("(no rule)", ()),
+        )
+        groups[rule].append(path)
+
+    print(f"{owner}/{name}#{number}: {pr['title']}")
+    print(f"  state={pr['state']} reviewDecision={pr['reviewDecision']} base={pr['baseRefName']}")
+    print(f"  approved by: {', '.join(sorted(approvals)) or 'nobody'}")
+    if pending:
+        print(f"  code-owner review still requested from: {', '.join(sorted(pending))}")
+    print()
+
+    missing: dict[tuple[str, ...], list[str]] = {}
+    for (pattern, owners), paths in sorted(groups.items()):
+        if not owners:
+            status = "no owner needed"
+        elif hits := {o: satisfied_by(o) for o in owners if satisfied_by(o)}:
+            status = "OK via " + "; ".join(f"{o} ({', '.join(w)})" for o, w in hits.items())
+        else:
+            status = "NEEDS one of: " + " ".join(owners)
+            missing[owners] = paths
+        print(f"[{pattern}] {status}")
+        for p in paths:
+            print(f"    {p}")
+
+    print()
+    if missing:
+        print("Still needed (any one owner per line):")
+        for owners, paths in missing.items():
+            print(f"  {' / '.join(owners)}  <- {len(paths)} file(s), e.g. {paths[0]}")
+        sys.exit(1)
+    print(
+        "All CODEOWNERS rules satisfied."
+        + (
+            ""
+            if pr["reviewDecision"] == "APPROVED"
+            else f" (GitHub still says {pr['reviewDecision']}: check required approval count"
+            " or other branch rules.)"
+        )
+    )
+
+
+if __name__ == "__main__":
+    main()
