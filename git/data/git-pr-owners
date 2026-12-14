@@ -7,6 +7,7 @@
 
 Usage:
     pr-owners https://github.pie.apple.com/foundation-models/axlearn/pull/3457
+    git pr-owners             # the current branch's PR
     pr-owners 3457            # repo taken from the current checkout (gh's default)
 
 For every changed file it finds the last matching CODEOWNERS rule on the PR's base branch
@@ -103,10 +104,22 @@ def load_codeowners(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
-    parser.add_argument("pr", help="PR URL, or PR number with --repo / the current checkout")
+    parser.add_argument(
+        "pr",
+        nargs="?",
+        help="PR URL or number (needs --repo outside a checkout); default: this branch's PR",
+    )
     parser.add_argument("--repo", help="HOST/OWNER/NAME when giving a bare PR number")
     args = parser.parse_args()
-    host, owner, name, number = parse_target(args.pr, args.repo)
+    target = (
+        args.pr
+        or subprocess.run(
+            ["gh", "pr", "view", "--json", "url", "-q", ".url"], capture_output=True, text=True
+        ).stdout.strip()
+    )
+    if not target:
+        raise SystemExit("No PR given and the current branch has no PR.")
+    host, owner, name, number = parse_target(target, args.repo)
 
     pr = json.loads(
         gh(
