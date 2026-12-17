@@ -155,11 +155,6 @@ def main() -> None:
         for r in pr["latestOpinionatedReviews"]["nodes"]
         if r["state"] == "APPROVED" and r["author"]
     }
-    pending = {
-        (n["requestedReviewer"].get("login") or n["requestedReviewer"].get("slug") or "?")
-        for n in pr["reviewRequests"]["nodes"]
-        if n["asCodeOwner"] and n["requestedReviewer"]
-    }
 
     @cache
     def team_members(org: str, slug: str) -> frozenset[str] | None:
@@ -199,22 +194,14 @@ def main() -> None:
     print(f"{owner}/{name}#{number}: {pr['title']}")
     print(f"  state={pr['state']} reviewDecision={pr['reviewDecision']} base={pr['baseRefName']}")
     print(f"  approved by: {', '.join(sorted(approvals)) or 'nobody'}")
-    if pending:
-        print(f"  code-owner review still requested from: {', '.join(sorted(pending))}")
-    print()
 
-    missing: dict[tuple[str, ...], list[str]] = {}
-    for (pattern, owners), paths in sorted(groups.items()):
-        if not owners:
-            status = "no owner needed"
-        elif hits := {o: satisfied_by(o) for o in owners if satisfied_by(o)}:
-            status = "OK via " + "; ".join(f"{o} ({', '.join(w)})" for o, w in hits.items())
-        else:
-            status = "NEEDS one of: " + " ".join(owners)
-            missing[owners] = paths
-        print(f"[{pattern}] {status}")
-        for p in paths:
-            print(f"    {p}")
+    # Files no current approval covers, each with the owners who could approve it.
+    missing = {
+        path: owners
+        for (_, owners), paths in groups.items()
+        if owners and not any(satisfied_by(o) for o in owners)
+        for path in paths
+    }
 
     def display_names(logins: list[str]) -> dict[str, str]:
         """Profile names for all logins in one GraphQL query (login when unset or unknown)."""
@@ -245,10 +232,21 @@ def main() -> None:
         }
         for who in people:
             approvable[who] += len(paths)
+    names = display_names(
+        sorted(
+            {w for w in approvable if not w.startswith("@")}
+            | {o.lstrip("@").lower() for owners in missing.values() for o in owners if "/" not in o}
+        )
+    )
+
+    def label(owner_ref: str) -> str:
+        return (
+            owner_ref if "/" in owner_ref else names.get(owner_ref.lstrip("@").lower(), owner_ref)
+        )
+
     if approvable:
         print()
         print("Who can approve (files they own / all files):")
-        names = display_names([w for w in approvable if not w.startswith("@")])
         rows = [(n, names.get(w, w), w) for w, n in approvable.items()]
         width = max(len(name) for _, name, _ in rows)
         for n, name, who in sorted(rows, key=lambda r: (-r[0], r[1].lower())):
@@ -257,9 +255,10 @@ def main() -> None:
 
     print()
     if missing:
-        print("Still needed (any one owner per line):")
-        for owners, paths in missing.items():
-            print(f"  {' / '.join(owners)}  <- {len(paths)} file(s), e.g. {paths[0]}")
+        print("Still needed (any one owner per file):")
+        width = max(len(path) for path in missing)
+        for path, owners in sorted(missing.items()):
+            print(f"  {path:<{width}}  {', '.join(sorted(map(label, owners), key=str.lower))}")
         sys.exit(1)
     print(
         "All CODEOWNERS rules satisfied."
