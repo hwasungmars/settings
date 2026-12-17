@@ -8,7 +8,7 @@ latter, pull request state on GitHub is the sole authority, which is what makes 
 merge strategy -- squash, rebase, merge commit -- irrelevant here.
 
 A linked worktree on a detached HEAD (a review checkout, a pinned commit) qualifies when
-it is clean and unlocked and its commit is contained in a remote-tracking ref, or in the
+it is clean and unlocked and its commit is contained in a branch or remote-tracking ref, or in the
 final head of a closed pull request, which GitHub keeps. Worktrees listed under the git
 config key `tidy-repos.keepWorktree` are never removed.
 
@@ -322,7 +322,8 @@ def detached_removable(
 ) -> tuple[str | None, str]:
     """(reason to remove, "") or (None, why it stays) for one linked worktree on a detached HEAD.
 
-    Removable only when nothing is lost: the commit is on a remote-tracking ref, or inside the
+    Removable only when nothing is lost: the commit is on a branch or remote-tracking ref (one that
+    survived this run's pruning keeps it), or inside the
     final head of a closed PR (GitHub keeps that head). The PR is found by commit, else by the
     worktree's `<repo>-pr<N>` name; an open one keeps it.
     """
@@ -335,6 +336,7 @@ def detached_removable(
             sha,
             "--format=%(refname:lstrip=2)",
             "--count=1",
+            "refs/heads/",
             "refs/remotes/",
         ],
         cwd,
