@@ -6,9 +6,9 @@
 """Show which CODEOWNERS approvals a GitHub PR still needs.
 
 Usage:
-    pr-owners https://github.pie.apple.com/foundation-models/axlearn/pull/3457
-    git pr-owners             # the current branch's PR
-    pr-owners 3457            # repo taken from the current checkout (gh's default)
+    pr-codeowners https://github.pie.apple.com/foundation-models/axlearn/pull/3457
+    git pr-codeowners             # the current branch's PR
+    pr-codeowners 3457            # repo taken from the current checkout (gh's default)
 
 For every changed file it finds the last matching CODEOWNERS rule on the PR's base branch
 (GitHub's "last match wins"), then says whether a current approval satisfies that rule: an
