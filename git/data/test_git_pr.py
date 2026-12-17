@@ -76,7 +76,9 @@ class DetachedWorktreeTest(unittest.TestCase):
         unique = self.commit("two")
         git("reset", "-q", "--hard", "origin/master", cwd=self.main)
         path = self.detached("repo-pr123", unique)
-        with mock.patch.object(git_pr, "pr_head_contains", return_value=("MERGED", True)) as look:
+        with mock.patch.object(
+            git_pr, "pr_head_contains", return_value=("MERGED", True, None)
+        ) as look:
             assert self.prune() == 1
         look.assert_called_once()
         assert look.call_args.args[1] == 123  # the PR named by the worktree
@@ -86,7 +88,7 @@ class DetachedWorktreeTest(unittest.TestCase):
         unique = self.commit("two")
         git("reset", "-q", "--hard", "origin/master", cwd=self.main)
         path = self.detached("repo-pr7", unique)
-        with mock.patch.object(git_pr, "pr_head_contains", return_value=("OPEN", True)):
+        with mock.patch.object(git_pr, "pr_head_contains", return_value=("OPEN", True, None)):
             assert self.prune() == 0
         assert path.exists()
 
@@ -94,7 +96,7 @@ class DetachedWorktreeTest(unittest.TestCase):
         unique = self.commit("two")
         git("reset", "-q", "--hard", "origin/master", cwd=self.main)
         path = self.detached("repo-pr8", unique)
-        with mock.patch.object(git_pr, "pr_head_contains", return_value=("CLOSED", False)):
+        with mock.patch.object(git_pr, "pr_head_contains", return_value=("CLOSED", False, None)):
             assert self.prune() == 0
         assert path.exists()
 
@@ -106,7 +108,9 @@ class DetachedWorktreeTest(unittest.TestCase):
             mock.patch.object(
                 git_pr, "prs_with_commit", return_value=[{"number": 42, "state": "closed"}]
             ),
-            mock.patch.object(git_pr, "pr_head_contains", return_value=("MERGED", True)) as look,
+            mock.patch.object(
+                git_pr, "pr_head_contains", return_value=("MERGED", True, None)
+            ) as look,
         ):
             assert self.prune() == 1
         assert look.call_args.args[1] == 42
@@ -127,6 +131,96 @@ class DetachedWorktreeTest(unittest.TestCase):
         git("worktree", "add", "-q", "-b", "feature", str(path), "origin/master", cwd=self.main)
         assert self.prune() == 0
         assert path.exists()
+
+
+class BranchVerdictTest(unittest.TestCase):
+    """The rules `git pr` and tidy-repos share, on a throwaway repo; GitHub stubbed."""
+
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="test-git-pr-v-"))
+        self.repo = self.tmp / "repo"
+        git("init", "-q", "-b", "master", str(self.repo), cwd=self.tmp)
+        for k, v in (("user.email", "t@example.com"), ("user.name", "t")):
+            git("config", k, v, cwd=self.repo)
+        self.commit("base.txt", "base")
+
+    def commit(self, name: str, text: str) -> str:
+        (self.repo / name).write_text(text)
+        git("add", "-A", cwd=self.repo)
+        git("commit", "-q", "-m", name, cwd=self.repo)
+        return git("rev-parse", "HEAD", cwd=self.repo)
+
+    def verdict(
+        self, tip: str, prs: list | None, by_commit: list | None = None, base: str | None = None
+    ) -> tuple[bool | None, str]:
+        with (
+            mock.patch.object(git_pr, "_prs_for_branch", return_value=prs),
+            mock.patch.object(git_pr, "prs_with_commit", return_value=by_commit or []),
+        ):
+            return git_pr.branch_verdict(
+                "feature", tip, cwd=str(self.repo), repo="o/r", base_ref=base
+            )
+
+    def pr(self, head: str, state: str = "MERGED", number: int = 5) -> dict:
+        return {
+            "number": number,
+            "state": state,
+            "head": head,
+            "base": "master",
+            "closed_at": "2026-12-16",
+            "merged": state == "MERGED",
+        }
+
+    def test_an_open_pr_keeps_it(self) -> None:
+        tip = self.commit("a.txt", "a")
+        assert self.verdict(tip, [self.pr(tip, "OPEN")]) == (None, "pull request still open")
+
+    def test_unreachable_github_keeps_it(self) -> None:
+        tip = self.commit("a.txt", "a")
+        assert self.verdict(tip, None)[0] is None
+
+    def test_a_tip_in_the_default_branch_is_done(self) -> None:
+        tip = self.commit("a.txt", "a")
+        assert self.verdict(tip, [], base="master") == (True, "already in master")
+
+    def test_no_pr_but_a_closed_pr_has_the_commit(self) -> None:
+        tip = self.commit("a.txt", "a")
+        done, how = self.verdict(
+            tip, [], by_commit=[{"number": 9, "state": "closed", "merged_at": "x"}]
+        )
+        assert (done, how) == (True, "#9 merged, same commit")
+
+    def test_no_pr_at_all_keeps_it(self) -> None:
+        tip = self.commit("a.txt", "a")
+        assert self.verdict(tip, []) == (False, "no PR was ever opened from it")
+
+    def test_a_tip_inside_a_closed_prs_head_is_done(self) -> None:
+        tip = self.commit("a.txt", "a")
+        head = self.commit("b.txt", "b")  # someone pushed after us
+        assert self.verdict(tip, [self.pr(head)]) == (True, "#5 merged")
+
+    def test_commits_the_pr_lacks_already_in_the_base_by_patch(self) -> None:
+        git("checkout", "-q", "-b", "feature", cwd=self.repo)
+        head = self.commit("a.txt", "a")  # the PR, squash-merged
+        tip = self.commit("b.txt", "b")  # pushed after; the same patch reached master another way
+        git("checkout", "-q", "master", cwd=self.repo)
+        self.commit("other.txt", "o")  # master moved on, so its copies get other SHAs
+        self.commit("a.txt", "a")
+        self.commit("b.txt", "b")
+        assert not git_pr.is_contained_in(tip, "master", str(self.repo))
+        done, how = self.verdict(tip, [self.pr(head)], base="master")
+        assert done
+        assert "already in the base by patch" in how
+
+    def test_unmerged_work_keeps_it(self) -> None:
+        git("checkout", "-q", "-b", "feature", cwd=self.repo)
+        head = self.commit("a.txt", "a")
+        tip = self.commit("b.txt", "b")  # never landed anywhere
+        git("checkout", "-q", "master", cwd=self.repo)
+        assert self.verdict(tip, [self.pr(head)], base="master") == (
+            False,
+            "has commits #5 does not",
+        )
 
 
 class RemoteSlugTest(unittest.TestCase):

@@ -140,43 +140,6 @@ def remove_worktree(branch: str, path: str, cwd: str | None = None) -> bool:
     return True
 
 
-def pull_requests(
-    branch: str, cwd: str | None = None, repo: str | None = None
-) -> list[dict[str, str]] | None:
-    """State and head commit of every pull request having `branch` as its head.
-
-    An empty list means no pull request was ever opened for it. Returns None when
-    GitHub could not be consulted (`gh` missing, unauthenticated, offline) or
-    answered with something other than the requested JSON, either of which is
-    distinct from a definitive "no pull requests".
-    """
-    out = run_cmd(
-        [
-            "gh",
-            "pr",
-            "list",
-            "--head",
-            branch,
-            "--state",
-            "all",
-            "--limit",
-            str(PR_PAGE_SIZE),
-            "--json",
-            "state,headRefOid",
-            *(["--repo", repo] if repo else []),
-        ],
-        cwd,
-    )
-    if out is None:
-        return None
-    try:
-        prs = json.loads(out)
-    except json.JSONDecodeError:
-        LOGGER.debug(f"{branch}: gh returned non-JSON output: {out!r}")
-        return None
-    return prs if isinstance(prs, list) else None
-
-
 def is_contained_in(tip: str, commit: str, cwd: str | None = None) -> bool:
     """Whether `tip` is `commit` or one of its ancestors.
 
@@ -186,53 +149,191 @@ def is_contained_in(tip: str, commit: str, cwd: str | None = None) -> bool:
     return run_cmd(["git", "merge-base", "--is-ancestor", tip, commit], cwd) is not None
 
 
+def _prs_for_branch(
+    branch: str, cwd: str | None, repo: str | None, head_owner: str | None, cache: dict | None
+) -> list[dict] | None:
+    """Every PR from `branch`, normalised to {number, state, head, base, closed_at, merged}, or
+    None when GitHub could not be asked. With `head_owner` the lookup is exact
+    (`pulls?head=<owner>:<branch>`); without it, by name (`gh pr list --head`), and containment
+    is what ties a PR to this branch."""
+    key = ("branch", branch, head_owner)
+    if cache is not None and key in cache:
+        return cache[key]
+    if head_owner and repo:
+        out = run_cmd(
+            ["gh", "api", f"repos/{repo}/pulls?state=all&head={head_owner}:{branch}"], cwd
+        )
+        raw = _json_list(out)
+        found = (
+            None
+            if raw is None
+            else [
+                {
+                    "number": p["number"],
+                    "state": "MERGED" if p.get("merged_at") else p["state"].upper(),
+                    "head": p["head"]["sha"],
+                    "base": p["base"]["ref"],
+                    "closed_at": p.get("closed_at") or "",
+                    "merged": bool(p.get("merged_at")),
+                }
+                for p in raw
+            ]
+        )
+    else:
+        out = run_cmd(
+            [
+                "gh",
+                "pr",
+                "list",
+                "--head",
+                branch,
+                "--state",
+                "all",
+                "--limit",
+                str(PR_PAGE_SIZE),
+                "--json",
+                "number,state,headRefOid,baseRefName,closedAt",
+                *(["--repo", repo] if repo else []),
+            ],
+            cwd,
+        )
+        raw = _json_list(out)
+        found = (
+            None
+            if raw is None
+            else [
+                {
+                    "number": p["number"],
+                    "state": p["state"],
+                    "head": p["headRefOid"],
+                    "base": p["baseRefName"],
+                    "closed_at": p.get("closedAt") or "",
+                    "merged": p["state"] == "MERGED",
+                }
+                for p in raw
+            ]
+        )
+    if cache is not None and found is not None:
+        cache[key] = found
+    return found
+
+
+def _json_list(out: str | None) -> list | None:
+    try:
+        value = json.loads(out) if out else None
+    except json.JSONDecodeError:
+        return None
+    return value if isinstance(value, list) else None
+
+
+def _have(ref: str, cwd: str | None) -> bool:
+    return run_cmd(["git", "cat-file", "-e", f"{ref}^{{commit}}"], cwd) is not None
+
+
+def _in_pr_head(tip: str, pr: dict, cwd: str | None, remote: str, fetch_tip: tuple | None) -> bool:
+    """Whether `tip` is inside the PR's final head, fetching the head (and, given `fetch_tip`,
+    the tip) when it is not local: a squash-merged PR's head is on no branch."""
+    head = pr["head"]
+    if tip == head:
+        return True
+    if not _have(head, cwd):
+        run_cmd(["git", "fetch", "--quiet", remote, f"refs/pull/{pr['number']}/head"], cwd)
+    if fetch_tip and not _have(tip, cwd):
+        run_cmd(["git", "fetch", "--quiet", *fetch_tip], cwd)
+    return is_contained_in(tip, head, cwd)
+
+
+def _in_base_by_patch(
+    tip: str, pr: dict, cwd: str | None, remote: str, base_ref: str | None
+) -> bool:
+    """Whether every commit of `tip` the PR's head lacks is already in the base by patch.
+
+    SHA containment misses a commit made after the last push whose change reached the base through
+    another PR (same patch, another SHA). `git cherry <base> <tip> <head>` marks each commit of
+    `tip` not in `<base>` (leaving out what `<head>` has) `-` when the base has the same patch, `+`
+    when not. Anything uncertain (an object that is not local, an empty answer) says no.
+    """
+    base = base_ref or f"{remote}/{pr['base']}"
+    if not all(_have(ref, cwd) for ref in (tip, pr["head"], base)):
+        return False
+    out = run_cmd(["git", "cherry", base, tip, pr["head"]], cwd)
+    return out is not None and all(ln.startswith("- ") for ln in out.split("\n") if ln)
+
+
+def branch_verdict(
+    branch: str,
+    tip: str,
+    *,
+    cwd: str | None = None,
+    repo: str | None = None,
+    base_ref: str | None = None,
+    remote: str = "origin",
+    head_owner: str | None = None,
+    fetch_tip: tuple | None = None,
+    cache: dict | None = None,
+) -> tuple[bool | None, str]:
+    """Whether deleting `branch` at `tip` loses nothing: (True, how), (False, why it stays), or
+    (None, why) while GitHub cannot be asked or a PR is open.
+
+    The one definition `git pr` and the tidy-repos skill share. In order: an open PR keeps it; the
+    default branch (`base_ref`) containing the tip frees it; with no PR under its name, a closed PR
+    that GitHub associates with the tip commit frees it (a copy of a PR branch under another name);
+    otherwise a closed PR whose final head contains the tip, or whose base already has the missing
+    commits by patch, frees it.
+    """
+    prs = _prs_for_branch(branch, cwd, repo, head_owner, cache)
+    if prs is None:
+        return None, "GitHub unreachable"
+    if len(prs) >= PR_PAGE_SIZE:
+        return None, f"over {PR_PAGE_SIZE} pull requests, list may be short"
+    if any(pr["state"] not in TERMINAL_STATES for pr in prs):
+        return None, "pull request still open"
+    if base_ref is not None and is_contained_in(tip, base_ref, cwd):
+        return True, f"already in {base_ref.removeprefix('refs/remotes/')}"
+    if not prs:
+        key = ("commit", tip)
+        by_commit = cache.get(key) if cache is not None and key in cache else None
+        if by_commit is None:
+            by_commit = prs_with_commit(tip, cwd, repo) or []
+            if cache is not None:
+                cache[key] = by_commit
+        if any(p.get("state") == "open" for p in by_commit):
+            return None, "a pull request with its tip commit is still open"
+        if by_commit:
+            last = max(by_commit, key=lambda p: p.get("closed_at") or "")
+            how = "merged" if last.get("merged_at") else "closed"
+            return True, f"#{last['number']} {how}, same commit"
+        return False, "no PR was ever opened from it"
+    ordered = sorted(prs, key=lambda pr: pr["closed_at"], reverse=True)
+    for pr in ordered:
+        how = f"#{pr['number']} {'merged' if pr['merged'] else 'closed'}"
+        if _in_pr_head(tip, pr, cwd, remote, fetch_tip):
+            return True, how
+    last = ordered[0]
+    if _in_base_by_patch(tip, last, cwd, remote, base_ref):
+        how = f"#{last['number']} {'merged' if last['merged'] else 'closed'}"
+        return True, f"{how}, and the commits it lacks are already in the base by patch"
+    return False, f"has commits #{last['number']} does not"
+
+
 def prune_reason(
     branch: str,
     tip: str,
     default_ref: str | None,
     cwd: str | None = None,
     repo: str | None = None,
+    remote: str = "origin",
 ) -> str | None:
     """Why deleting `branch` at commit `tip` would lose nothing, or None to keep it.
 
-    An unfinished pull request vetoes both qualifying rules. Pull requests are
-    consulted first, so an unreachable GitHub keeps every branch even though the
-    `default_ref` rule needs no network.
-
-    Logs its own reason for keeping a branch. A reason for deleting is returned
-    rather than logged, so the caller can report it and the deletion on one line.
+    `branch_verdict` decides; this logs a reason for keeping, and returns a reason for deleting
+    so the caller can report it and the deletion on one line.
     """
-    prs = pull_requests(branch, cwd, repo)
-    if prs is None:
-        LOGGER.warning(paint(f"{branch}: GitHub unreachable, keeping", YELLOW))
-        return None
-    if len(prs) >= PR_PAGE_SIZE:
-        truncated = f"{branch}: over {PR_PAGE_SIZE} pull requests, list may be short, keeping"
-        LOGGER.warning(paint(truncated, YELLOW))
-        return None
-    # A reopened branch's fresh pull request outranks any number of finished ones, and
-    # outranks the default branch already holding the work.
-    if any(pr["state"] not in TERMINAL_STATES for pr in prs):
-        LOGGER.info(paint(f"{branch}: pull request still open, keeping", GREEN))
-        return None
-
-    # This rule reaches branches no pull request names -- a review checkout, a bookmark
-    # into the default branch's history -- which the head-commit test below never matches.
-    if default_ref is not None and is_contained_in(tip, default_ref, cwd):
-        upstream = default_ref.removeprefix("refs/remotes/")
-        return f"already contained in {upstream}"
-
-    if not prs:
-        LOGGER.info(paint(f"{branch}: no pull request, keeping", YELLOW))
-        return None
-    # `gh pr list --head` matches on branch name alone, so another author's branch of the
-    # same name matches just as well; containment is what ties a finished pull request to
-    # this ref. Containment rather than equality because a head advances server-side --
-    # the "Update branch" button, say -- leaving a local tip behind it but inside it.
-    if any(is_contained_in(tip, pr["headRefOid"], cwd) for pr in prs):
-        return "every pull request finished"
-    unmatched = f"{branch}: tip is not inside a finished pull request's head, keeping"
-    LOGGER.info(paint(unmatched, YELLOW))
+    done, how = branch_verdict(branch, tip, cwd=cwd, repo=repo, base_ref=default_ref, remote=remote)
+    if done:
+        return how
+    colour = GREEN if how == "pull request still open" else YELLOW
+    LOGGER.info(paint(f"{branch}: {how}, keeping", colour))
     return None
 
 
@@ -287,35 +388,30 @@ def prs_with_commit(sha: str, cwd: str | None, repo: str | None) -> list[dict] |
 
 def pr_head_contains(
     sha: str, number: int, cwd: str | None, repo: str | None, remote: str
-) -> tuple[str | None, bool]:
-    """(state, contains) for PR `number`: its state, and whether its final head contains `sha`.
+) -> tuple[str | None, bool, dict | None]:
+    """(state, contains, pr) for PR `number`: its state, whether its final head contains `sha`,
+    and the PR as {number, head, base} (None if GitHub could not say).
 
     The head is fetched as `<remote> pull/<N>/head`, since a squash-merged PR's head is on no
     branch; containment can only be checked with the object present.
     """
     out = run_cmd(
         [
-            "gh",
-            "pr",
-            "view",
-            str(number),
-            "--json",
-            "state,headRefOid",
+            "gh", "pr", "view", str(number), "--json", "state,headRefOid,baseRefName",
             *(["--repo", repo] if repo else []),
         ],
         cwd,
     )
     try:
-        pr = json.loads(out) if out else None
+        raw = json.loads(out) if out else None
     except json.JSONDecodeError:
-        pr = None
-    if not isinstance(pr, dict):
-        return None, False
-    head = pr.get("headRefOid", "")
-    if head and run_cmd(["git", "cat-file", "-e", f"{head}^{{commit}}"], cwd) is None:
+        raw = None
+    if not isinstance(raw, dict) or not raw.get("headRefOid"):
+        return None, False, None
+    pr = {"number": number, "head": raw["headRefOid"], "base": raw.get("baseRefName", "master")}
+    if not _have(pr["head"], cwd):
         run_cmd(["git", "fetch", "--quiet", remote, f"pull/{number}/head"], cwd)
-    return pr.get("state"), bool(head) and is_contained_in(sha, head, cwd)
-
+    return raw.get("state"), is_contained_in(sha, pr["head"], cwd), pr
 
 def detached_removable(
     wt: dict, cwd: str | None, repo: str | None, remote: str
@@ -351,9 +447,11 @@ def detached_removable(
     if m := PR_CHECKOUT_NAME.search(os.path.basename(wt["path"].rstrip("/"))):
         candidates.append(int(m.group(1)))
     for number in dict.fromkeys(candidates):
-        state, contains = pr_head_contains(sha, number, cwd, repo, remote)
+        state, contains, pr = pr_head_contains(sha, number, cwd, repo, remote)
         if state in TERMINAL_STATES and contains:
             return f"its commit is inside closed #{number}'s final head", ""
+        if state in TERMINAL_STATES and pr and _in_base_by_patch(sha, pr, cwd, remote, None):
+            return f"closed #{number}'s base already has its commits by patch", ""
         if state not in TERMINAL_STATES and state is not None:
             return None, f"#{number} is still {state.lower()}"
     return None, "its commit is on no remote ref and in no closed pull request"
