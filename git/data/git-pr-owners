@@ -21,6 +21,7 @@ Needs `gh` authenticated for the PR's host.
 import argparse
 import json
 import re
+import shutil
 import subprocess
 import sys
 from collections import defaultdict
@@ -257,8 +258,18 @@ def main() -> None:
     if missing:
         print("Still needed (any one owner per file):")
         width = max(len(path) for path in missing)
+        # Wrap the names to the terminal, continuation lines aligned under the first name.
+        columns = shutil.get_terminal_size((120, 24)).columns
         for path, owners in sorted(missing.items()):
-            print(f"  {path:<{width}}  {', '.join(sorted(map(label, owners), key=str.lower))}")
+            # Break only between names, never inside one.
+            limit = max(columns, width + 40) - width - 2
+            lines = [""]
+            for who in sorted(map(label, owners), key=str.lower):
+                if lines[-1] and len(lines[-1]) + len(who) + 2 > limit:
+                    lines[-1] += ","
+                    lines.append("")
+                lines[-1] += (", " if lines[-1] else "") + who
+            print(f"{path:<{width}}  " + ("\n" + " " * (width + 2)).join(lines))
         sys.exit(1)
     print(
         "All CODEOWNERS rules satisfied."
