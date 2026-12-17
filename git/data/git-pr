@@ -1,11 +1,20 @@
 #!/usr/bin/env python3
 
-"""Prune local branches that hold no unique work.
+"""Prune local branches, and detached worktrees, that hold no unique work.
 
 A branch qualifies two ways: the default branch already contains its tip, or every
 pull request for it is finished and its tip sits inside one of their heads. For the
 latter, pull request state on GitHub is the sole authority, which is what makes the
 merge strategy -- squash, rebase, merge commit -- irrelevant here.
+
+A linked worktree on a detached HEAD (a review checkout, a pinned commit) qualifies when
+it is clean and unlocked and its commit is contained in a remote-tracking ref, or in the
+final head of a closed pull request, which GitHub keeps. Worktrees listed under the git
+config key `tidy-repos.keepWorktree` are never removed.
+
+Also a library: the tidy-repos skill's `tidy_repos.py` imports this file, so the functions
+take the repository directory (`cwd`) and, for `gh`, its `owner/name` (`repo`) rather than
+assuming the current directory and its `origin`.
 """
 
 __author__ = "Hwasung Lee"
@@ -13,6 +22,7 @@ __author__ = "Hwasung Lee"
 import json
 import logging
 import os
+import re
 import subprocess
 import sys
 
@@ -37,6 +47,12 @@ PR_PAGE_SIZE = 100
 
 DEFAULT_REF_PREFIX = "refs/remotes/origin/"
 
+# Worktrees something reuses, and so are never removed (the tidy-repos skill's key).
+KEEP_WORKTREE_KEY = "tidy-repos.keepWorktree"
+
+# A review checkout's directory name: `<repo>-pr<N>`. The PR it names is checked, never trusted.
+PR_CHECKOUT_NAME = re.compile(r"-pr(\d+)$")
+
 # Per-branch verdicts are coloured: blue for a branch being deleted, green for one held
 # by an open pull request, yellow for every other reason to keep.
 BLUE, GREEN, YELLOW, RESET = "\033[94m", "\033[32m", "\033[33m", "\033[0m"
@@ -50,7 +66,7 @@ def paint(text: str, colour: str) -> str:
     return f"{colour}{text}{RESET}" if COLOUR else text
 
 
-def run_cmd(cmd: list[str]) -> str | None:
+def run_cmd(cmd: list[str], cwd: str | None = None) -> str | None:
     """Execute a command and return its stripped stdout, or None if it failed.
 
     Never raises, so callers decide whether a given failure is fatal. Note that a
@@ -61,7 +77,7 @@ def run_cmd(cmd: list[str]) -> str | None:
     """
     try:
         completed = subprocess.run(
-            cmd, capture_output=True, text=True, errors="surrogateescape", check=True
+            cmd, capture_output=True, text=True, errors="surrogateescape", check=True, cwd=cwd
         )
     except (subprocess.CalledProcessError, OSError) as e:
         LOGGER.debug(f"Command failed: {' '.join(cmd)}\n{getattr(e, 'stderr', '')}")
@@ -69,7 +85,7 @@ def run_cmd(cmd: list[str]) -> str | None:
     return completed.stdout.strip()
 
 
-def default_branch_ref() -> str | None:
+def default_branch_ref(cwd: str | None = None, prefix: str = DEFAULT_REF_PREFIX) -> str | None:
     """Remote-tracking ref of the repository's default branch, fully qualified.
 
     Fully qualified because `--short` abbreviates to `remotes/origin/main` when a
@@ -77,11 +93,11 @@ def default_branch_ref() -> str | None:
     local branch, so work that landed upstream counts whether or not it was pulled.
     None when the remote records no default.
     """
-    ref = run_cmd(["git", "symbolic-ref", DEFAULT_REF_PREFIX + "HEAD"])
-    return ref if ref is not None and ref.startswith(DEFAULT_REF_PREFIX) else None
+    ref = run_cmd(["git", "symbolic-ref", prefix + "HEAD"], cwd)
+    return ref if ref is not None and ref.startswith(prefix) else None
 
 
-def checked_out_branches() -> dict[str, str | None]:
+def checked_out_branches(cwd: str | None = None) -> dict[str, str | None]:
     """Branches checked out in some worktree, mapped to that worktree's path.
 
     The path is None for the main worktree, which cannot be removed, so a branch
@@ -89,7 +105,7 @@ def checked_out_branches() -> dict[str, str | None]:
     branch paused mid-rebase or mid-bisect is absent; git's own refusal is what keeps
     those.
     """
-    out = run_cmd(["git", "worktree", "list", "--porcelain"])
+    out = run_cmd(["git", "worktree", "list", "--porcelain"], cwd)
     if out is None:
         # An empty map would read as "nothing is checked out", so every doomed delete
         # would be attempted and then counted as a failure.
@@ -111,20 +127,22 @@ def checked_out_branches() -> dict[str, str | None]:
     return branches
 
 
-def remove_worktree(branch: str, path: str) -> bool:
+def remove_worktree(branch: str, path: str, cwd: str | None = None) -> bool:
     """Remove the linked worktree at `path` that holds `branch`, logging the outcome.
 
     Without `--force`, git refuses a worktree with uncommitted or untracked changes,
     or a locked one, so nothing unsaved is lost.
     """
-    if run_cmd(["git", "worktree", "remove", path]) is None:
+    if run_cmd(["git", "worktree", "remove", path], cwd) is None:
         LOGGER.warning(paint(f"{branch}: worktree {path} is dirty or locked, keeping", YELLOW))
         return False
     LOGGER.info(paint(f"{branch}: removed worktree {path}", BLUE))
     return True
 
 
-def pull_requests(branch: str) -> list[dict[str, str]] | None:
+def pull_requests(
+    branch: str, cwd: str | None = None, repo: str | None = None
+) -> list[dict[str, str]] | None:
     """State and head commit of every pull request having `branch` as its head.
 
     An empty list means no pull request was ever opened for it. Returns None when
@@ -134,12 +152,20 @@ def pull_requests(branch: str) -> list[dict[str, str]] | None:
     """
     out = run_cmd(
         [
-            "gh", "pr", "list",
-            "--head", branch,
-            "--state", "all",
-            "--limit", str(PR_PAGE_SIZE),
-            "--json", "state,headRefOid",
-        ]
+            "gh",
+            "pr",
+            "list",
+            "--head",
+            branch,
+            "--state",
+            "all",
+            "--limit",
+            str(PR_PAGE_SIZE),
+            "--json",
+            "state,headRefOid",
+            *(["--repo", repo] if repo else []),
+        ],
+        cwd,
     )
     if out is None:
         return None
@@ -151,16 +177,22 @@ def pull_requests(branch: str) -> list[dict[str, str]] | None:
     return prs if isinstance(prs, list) else None
 
 
-def is_contained_in(tip: str, commit: str) -> bool:
+def is_contained_in(tip: str, commit: str, cwd: str | None = None) -> bool:
     """Whether `tip` is `commit` or one of its ancestors.
 
     False when either object is missing from the clone: containment cannot be
     established, and "not established" has to read as "not contained".
     """
-    return run_cmd(["git", "merge-base", "--is-ancestor", tip, commit]) is not None
+    return run_cmd(["git", "merge-base", "--is-ancestor", tip, commit], cwd) is not None
 
 
-def prune_reason(branch: str, tip: str, default_ref: str | None) -> str | None:
+def prune_reason(
+    branch: str,
+    tip: str,
+    default_ref: str | None,
+    cwd: str | None = None,
+    repo: str | None = None,
+) -> str | None:
     """Why deleting `branch` at commit `tip` would lose nothing, or None to keep it.
 
     An unfinished pull request vetoes both qualifying rules. Pull requests are
@@ -170,7 +202,7 @@ def prune_reason(branch: str, tip: str, default_ref: str | None) -> str | None:
     Logs its own reason for keeping a branch. A reason for deleting is returned
     rather than logged, so the caller can report it and the deletion on one line.
     """
-    prs = pull_requests(branch)
+    prs = pull_requests(branch, cwd, repo)
     if prs is None:
         LOGGER.warning(paint(f"{branch}: GitHub unreachable, keeping", YELLOW))
         return None
@@ -186,7 +218,7 @@ def prune_reason(branch: str, tip: str, default_ref: str | None) -> str | None:
 
     # This rule reaches branches no pull request names -- a review checkout, a bookmark
     # into the default branch's history -- which the head-commit test below never matches.
-    if default_ref is not None and is_contained_in(tip, default_ref):
+    if default_ref is not None and is_contained_in(tip, default_ref, cwd):
         upstream = default_ref.removeprefix("refs/remotes/")
         return f"already contained in {upstream}"
 
@@ -197,11 +229,163 @@ def prune_reason(branch: str, tip: str, default_ref: str | None) -> str | None:
     # same name matches just as well; containment is what ties a finished pull request to
     # this ref. Containment rather than equality because a head advances server-side --
     # the "Update branch" button, say -- leaving a local tip behind it but inside it.
-    if any(is_contained_in(tip, pr["headRefOid"]) for pr in prs):
+    if any(is_contained_in(tip, pr["headRefOid"], cwd) for pr in prs):
         return "every pull request finished"
     unmatched = f"{branch}: tip is not inside a finished pull request's head, keeping"
     LOGGER.info(paint(unmatched, YELLOW))
     return None
+
+
+def linked_worktrees(cwd: str | None = None) -> list[dict]:
+    """Every linked worktree (not the main one): `path`, `head`, `branch` (None if detached),
+    `locked` (None, or the lock reason, "" when none was given). Raises SystemExit if git fails."""
+    out = run_cmd(["git", "worktree", "list", "--porcelain"], cwd)
+    if out is None:
+        LOGGER.error("Could not list worktrees.")
+        raise SystemExit(1)
+    found = []
+    for record in out.split("\n\n")[1:]:
+        wt: dict = {"path": None, "head": None, "branch": None, "locked": None}
+        for line in record.split("\n"):
+            if line.startswith("worktree "):
+                wt["path"] = line.removeprefix("worktree ")
+            elif line.startswith("HEAD "):
+                wt["head"] = line.removeprefix("HEAD ")
+            elif line.startswith("branch refs/heads/"):
+                wt["branch"] = line.removeprefix("branch refs/heads/")
+            elif line == "locked" or line.startswith("locked "):
+                wt["locked"] = line.removeprefix("locked").strip()
+        if wt["path"]:
+            found.append(wt)
+    return found
+
+
+def keep_listed(cwd: str | None = None) -> set[str]:
+    """Resolved paths listed under `tidy-repos.keepWorktree`: worktrees something reuses."""
+    out = run_cmd(["git", "config", "--get-all", KEEP_WORKTREE_KEY], cwd) or ""
+    return {os.path.realpath(p) for p in out.split("\n") if p}
+
+
+def remote_slug(remote: str, cwd: str | None = None) -> str | None:
+    """`owner/name` of a remote's GitHub repository, from its URL (ssh or https)."""
+    url = run_cmd(["git", "remote", "get-url", remote], cwd)
+    m = re.search(r"[:/]([^/:]+/[^/]+?)(?:\.git)?/?$", url or "")
+    return m.group(1) if m else None
+
+
+def prs_with_commit(sha: str, cwd: str | None, repo: str | None) -> list[dict] | None:
+    """Every PR GitHub associates with commit `sha` (`commits/<sha>/pulls`); None if unreachable."""
+    if not repo:
+        return None
+    out = run_cmd(["gh", "api", f"repos/{repo}/commits/{sha}/pulls"], cwd)
+    try:
+        found = json.loads(out) if out else None
+    except json.JSONDecodeError:
+        return None
+    return found if isinstance(found, list) else None
+
+
+def pr_head_contains(
+    sha: str, number: int, cwd: str | None, repo: str | None, remote: str
+) -> tuple[str | None, bool]:
+    """(state, contains) for PR `number`: its state, and whether its final head contains `sha`.
+
+    The head is fetched as `<remote> pull/<N>/head`, since a squash-merged PR's head is on no
+    branch; containment can only be checked with the object present.
+    """
+    out = run_cmd(
+        [
+            "gh",
+            "pr",
+            "view",
+            str(number),
+            "--json",
+            "state,headRefOid",
+            *(["--repo", repo] if repo else []),
+        ],
+        cwd,
+    )
+    try:
+        pr = json.loads(out) if out else None
+    except json.JSONDecodeError:
+        pr = None
+    if not isinstance(pr, dict):
+        return None, False
+    head = pr.get("headRefOid", "")
+    if head and run_cmd(["git", "cat-file", "-e", f"{head}^{{commit}}"], cwd) is None:
+        run_cmd(["git", "fetch", "--quiet", remote, f"pull/{number}/head"], cwd)
+    return pr.get("state"), bool(head) and is_contained_in(sha, head, cwd)
+
+
+def detached_removable(
+    wt: dict, cwd: str | None, repo: str | None, remote: str
+) -> tuple[str | None, str]:
+    """(reason to remove, "") or (None, why it stays) for one linked worktree on a detached HEAD.
+
+    Removable only when nothing is lost: the commit is on a remote-tracking ref, or inside the
+    final head of a closed PR (GitHub keeps that head). The PR is found by commit, else by the
+    worktree's `<repo>-pr<N>` name; an open one keeps it.
+    """
+    sha = wt["head"]
+    on = run_cmd(
+        [
+            "git",
+            "for-each-ref",
+            "--contains",
+            sha,
+            "--format=%(refname:lstrip=2)",
+            "--count=1",
+            "refs/remotes/",
+        ],
+        cwd,
+    )
+    if on:
+        return f"its commit is on {on}", ""
+    candidates = []
+    by_commit = prs_with_commit(sha, cwd, repo) or []
+    if any(p.get("state") == "open" for p in by_commit):
+        return None, "a pull request with its commit is still open"
+    candidates += [p["number"] for p in by_commit]
+    if m := PR_CHECKOUT_NAME.search(os.path.basename(wt["path"].rstrip("/"))):
+        candidates.append(int(m.group(1)))
+    for number in dict.fromkeys(candidates):
+        state, contains = pr_head_contains(sha, number, cwd, repo, remote)
+        if state in TERMINAL_STATES and contains:
+            return f"its commit is inside closed #{number}'s final head", ""
+        if state not in TERMINAL_STATES and state is not None:
+            return None, f"#{number} is still {state.lower()}"
+    return None, "its commit is on no remote ref and in no closed pull request"
+
+
+def prune_detached_worktrees(
+    cwd: str | None = None, repo: str | None = None, remote: str = "origin"
+) -> int:
+    """Remove each clean, unlocked, not keep-listed detached worktree that loses nothing."""
+    keep = keep_listed(cwd)
+    removed = 0
+    for wt in linked_worktrees(cwd):
+        if wt["branch"] is not None or not wt["head"] or not os.path.isdir(wt["path"]):
+            continue
+        path = wt["path"]
+        if os.path.realpath(path) in keep:
+            continue
+        if wt["locked"] is not None:
+            LOGGER.info(paint(f"{path}: detached, locked, keeping", YELLOW))
+            continue
+        if run_cmd(["git", "status", "--porcelain"], path):
+            LOGGER.info(paint(f"{path}: detached with uncommitted changes, keeping", YELLOW))
+            continue
+        reason, why = detached_removable(wt, cwd, repo, remote)
+        if reason is None:
+            LOGGER.info(paint(f"{path}: detached, {why}, keeping", YELLOW))
+            continue
+        if run_cmd(["git", "worktree", "remove", path], cwd) is None:
+            LOGGER.warning(paint(f"{path}: worktree remove failed, keeping", YELLOW))
+            continue
+        restore = f"git worktree add --detach {path} {wt['head']}"
+        LOGGER.info(paint(f"{path}: detached and {reason}, removed\n(restore: {restore})", BLUE))
+        removed += 1
+    return removed
 
 
 def main() -> None:
@@ -273,6 +457,15 @@ def main() -> None:
             failed += 1
             continue
         deleted += 1
+
+    LOGGER.info("Checking detached worktrees...")
+    remote = (
+        "upstream" if run_cmd(["git", "remote", "get-url", "upstream"]) is not None else "origin"
+    )
+    removed = prune_detached_worktrees(None, remote_slug(remote), remote)
+    if removed:
+        LOGGER.info(f"Removed {removed} detached worktree(s).")
+    run_cmd(["git", "worktree", "prune"])
 
     if deleted:
         LOGGER.info(f"Pruned {deleted} branch(es).")
