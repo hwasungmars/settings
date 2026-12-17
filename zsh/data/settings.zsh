@@ -10,6 +10,10 @@
 . "$HOME/.local/bin/env"
 
 alias k='kubectl'
+# desk: never sleep, even with the lid closed (leave it running at the desk)
+alias desk='sudo pmset -a disablesleep 1 && pmset -g | grep SleepDisabled'
+# roam: normal laptop sleep (run before carrying it)
+alias roam='sudo pmset -a disablesleep 0 && pmset -g | grep SleepDisabled'
 
 export COLORTERM=truecolor
 

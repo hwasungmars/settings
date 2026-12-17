@@ -216,13 +216,19 @@ def main() -> None:
         for p in paths:
             print(f"    {p}")
 
-    @cache
-    def display_name(login: str) -> str:
-        try:
-            name = json.loads(gh(host, f"users/{login}")).get("name")
-        except RuntimeError:
-            name = None
-        return name or login
+    def display_names(logins: list[str]) -> dict[str, str]:
+        """Profile names for all logins in one GraphQL query (login when unset or unknown)."""
+        if not logins:
+            return {}
+        fields = " ".join(f'u{i}: user(login: "{w}") {{ name }}' for i, w in enumerate(logins))
+        result = subprocess.run(
+            ["gh", "api", "--hostname", host, "graphql", "-f", f"query={{ {fields} }}"],
+            capture_output=True,
+            text=True,
+        )
+        # Unknown logins make GraphQL report errors but still return the others' data.
+        data = (json.loads(result.stdout or "{}").get("data") or {}) if result.stdout else {}
+        return {w: ((data.get(f"u{i}") or {}).get("name") or w) for i, w in enumerate(logins)}
 
     # Who can approve how many files: a team owner counts for each of its members, or for the
     # team itself when its members are not visible to us.
@@ -242,9 +248,8 @@ def main() -> None:
     if approvable:
         print()
         print("Who can approve (files they own / all files):")
-        rows = [
-            (n, display_name(w) if not w.startswith("@") else w, w) for w, n in approvable.items()
-        ]
+        names = display_names([w for w in approvable if not w.startswith("@")])
+        rows = [(n, names.get(w, w), w) for w, n in approvable.items()]
         width = max(len(name) for _, name, _ in rows)
         for n, name, who in sorted(rows, key=lambda r: (-r[0], r[1].lower())):
             mark = " (approved)" if who in approvals else ""
