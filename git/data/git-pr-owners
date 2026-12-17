@@ -216,6 +216,40 @@ def main() -> None:
         for p in paths:
             print(f"    {p}")
 
+    @cache
+    def display_name(login: str) -> str:
+        try:
+            name = json.loads(gh(host, f"users/{login}")).get("name")
+        except RuntimeError:
+            name = None
+        return name or login
+
+    # Who can approve how many files: a team owner counts for each of its members, or for the
+    # team itself when its members are not visible to us.
+    approvable: dict[str, int] = defaultdict(int)
+    for (_, owners), paths in groups.items():
+        people = {
+            who
+            for o in owners
+            for who in (
+                [o.lstrip("@").lower()]
+                if "/" not in o
+                else sorted(team_members(*o.lstrip("@").lower().split("/", 1)) or [o])
+            )
+        }
+        for who in people:
+            approvable[who] += len(paths)
+    if approvable:
+        print()
+        print("Who can approve (files they own / all files):")
+        rows = [
+            (n, display_name(w) if not w.startswith("@") else w, w) for w, n in approvable.items()
+        ]
+        width = max(len(name) for _, name, _ in rows)
+        for n, name, who in sorted(rows, key=lambda r: (-r[0], r[1].lower())):
+            mark = " (approved)" if who in approvals else ""
+            print(f"  {name:<{width}}  {n}/{len(files)}  {who}{mark}")
+
     print()
     if missing:
         print("Still needed (any one owner per line):")
