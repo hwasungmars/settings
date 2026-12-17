@@ -2,6 +2,12 @@
 	default = current
 	autoSetupRemote = true
 
+[branch]
+	# `git switch -c x upstream/master` must not track upstream/master: with
+	# `simple` only a same-named start point is tracked, so the first push
+	# (push.autoSetupRemote) sets origin/x as upstream. master keeps its own.
+	autoSetupMerge = simple
+
 [pull]
 	ff = only
 
