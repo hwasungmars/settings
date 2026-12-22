@@ -38,10 +38,6 @@
 [user]
 	name  = Hwasung Lee
 	email = hwasung_lee@apple.com
-
-[credential]
-	helper = cache
-
 [pager]
 	branch = false
 	grep   = false
